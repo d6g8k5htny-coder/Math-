@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -25,6 +26,57 @@ try:
     AUDIT_SPEC.loader.exec_module(AUDIT)
 finally:
     sys.path.remove(str(PACKET))
+
+def phase_document(events):
+    # Unit-test fixture only; real replay evidence must come from the helper child.
+    return {
+        'authorized_files': ['fixture.py'],
+        'tests': [{'id': 'fixture.Fixture.test_%02d' % i, 'body_entered': True, 'module': 'fixture.py'}
+                  for i in range(71)],
+        'events': events,
+    }
+
+
+# Unit-test fixture only; real replay evidence must come from the helper child.
+SYNTHETIC_BASELINE = ('Ran 71 tests in 0.01s\nOK\nSOURCE_MUTATION_PHASES|' +
+                      json.dumps(phase_document([])) + '\n')
+
+
+def publish_runner_channel(env, result):
+    """Materialize the parent nonce file a mocked child did not write."""
+    if not isinstance(result, subprocess.CompletedProcess) or not isinstance(result.stderr, str):
+        return
+    env = env or {}
+    path, nonce = env.get('CBZ_SOURCE_RUNNER_EVIDENCE'), env.get('CBZ_SOURCE_RUNNER_NONCE')
+    if not path or not nonce:
+        return
+    lines = re.findall(r'^SOURCE_MUTATION_PHASES\|(.+)$', result.stderr, re.M)
+    if len(lines) != 1:
+        return
+    try:
+        phase = json.loads(lines[0])
+    except ValueError:
+        return
+    if not isinstance(phase, dict):
+        return
+    helper = M.origin_helper()
+    payload = {'sentinel': helper.RUNNER_SENTINEL, 'nonce': nonce,
+               'status': result.returncode if type(result.returncode) is int else None,
+               'authorized_files': phase.get('authorized_files'), 'events': phase.get('events'),
+               'tests': phase.get('tests')}
+    Path(path).write_text(json.dumps(payload) + '\n', encoding='utf-8')
+
+
+def publishing(result):
+    def run(*args, **kwargs):
+        publish_runner_channel(kwargs.get('env'), result)
+        return result
+    return run
+
+def provenance_command(mode='normal'):
+    flags = ['-O'] if mode == 'optimized' else []
+    return [sys.executable, '-E', '-B', *flags, '-S', str(M.ORIGIN_HELPER), '--_unittest',
+            '-m', 'unittest', 'discover', '-p', 'test_*.py', '-v']
 
 
 class ValidationTimeoutTests(unittest.TestCase):
@@ -119,22 +171,70 @@ class ValidationTimeoutTests(unittest.TestCase):
         self.assertEqual(list(self.out.iterdir()), [])
 
     def test_completed_baseline_behavior_and_outputs_are_unchanged(self):
-        completed = subprocess.CompletedProcess(self.command, 0, 'baseline stdout', 'Ran 71 tests\nOK\n')
-        with mock.patch.object(M.subprocess, 'run', return_value=completed):
-            M.execute(self.command, self.out, self.out, 'baseline', mode='normal')
+        command = provenance_command()
+        completed = subprocess.CompletedProcess(command, 0, 'baseline stdout', SYNTHETIC_BASELINE)
+        with mock.patch.object(M.subprocess, 'run', side_effect=publishing(completed)):
+            M.execute(command, self.out, self.out, 'baseline', mode='normal')
         self.assertEqual((self.out / 'baseline.stdout').read_text(), completed.stdout)
         self.assertEqual((self.out / 'baseline.stderr').read_text(), completed.stderr)
         self.assertFalse((self.out / 'baseline.timeout.json').exists())
 
-    def test_completed_assertion_rejection_is_still_expected_only_for_mutants(self):
-        stderr = 'Ran 71 tests\nAssertionError: changed semantics\nFAILED (failures=1)\n'
-        completed = subprocess.CompletedProcess(self.command, 1, '', stderr)
+    def test_completed_child_records_actual_status_and_stream_hashes(self):
+        command = provenance_command()
+        completed = subprocess.CompletedProcess(command, 0, 'captured stdout', SYNTHETIC_BASELINE)
+        with mock.patch.object(M.subprocess, 'run', side_effect=publishing(completed)):
+            M.execute(command, self.out, self.out, 'recorded', mode='normal')
+        self.assertTrue((self.out / 'recorded.process.json').is_file(), 'completed process record missing')
+        record = json.loads((self.out / 'recorded.process.json').read_text())
+        self.assertEqual(record['returncode'], 0)
+        self.assertEqual(record['argv'], command)
+        for stream in ('stdout', 'stderr'):
+            raw = (self.out / ('recorded.' + stream)).read_bytes()
+            self.assertEqual(record['streams'][stream], {'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()})
+
+    def test_baseline_without_origin_evidence_is_rejected(self):
+        command = provenance_command()
+        completed = subprocess.CompletedProcess(command, 0, '', 'Ran 71 tests in 0.01s\nOK\n')
         with mock.patch.object(M.subprocess, 'run', return_value=completed):
-            M.execute(self.command, self.out, self.out, 'mutant', mutant=True,
-                      mode='normal', mutation='allow_green_ci')
+            with self.assertRaisesRegex(RuntimeError, 'baseline'):
+                M.execute(command, self.out, self.out, 'missing_origin', mode='normal')
+        self.assertEqual(json.loads((self.out / 'missing_origin.process.json').read_text())['returncode'], 0)
+
+    def test_unwritable_process_record_refuses_success(self):
+        command = provenance_command()
+        completed = subprocess.CompletedProcess(command, 0, '', SYNTHETIC_BASELINE)
+        original = Path.write_text
+        def fail_record(path, *args, **kwargs):
+            if path.name == 'blocked.process.json':
+                raise OSError('record blocked')
+            return original(path, *args, **kwargs)
+        with mock.patch.object(M.subprocess, 'run', side_effect=publishing(completed)), mock.patch.object(Path, 'write_text', fail_record):
+            with self.assertRaisesRegex(OSError, 'record blocked'):
+                M.execute(command, self.out, self.out, 'blocked', mode='normal')
+
+    def test_baseline_missing_body_or_duplicate_evidence_is_rejected(self):
+        command = provenance_command()
+        malformed = [SYNTHETIC_BASELINE.replace('"body_entered": true', '"body_entered": false', 1),
+                     SYNTHETIC_BASELINE + 'SOURCE_MUTATION_PHASES|' + SYNTHETIC_BASELINE.split('SOURCE_MUTATION_PHASES|', 1)[1]]
+        for text in malformed:
+            with self.subTest(text=text[:100]):
+                completed = subprocess.CompletedProcess(command, 0, '', text)
+                with mock.patch.object(M.subprocess, 'run', return_value=completed):
+                    with self.assertRaisesRegex(RuntimeError, 'baseline'):
+                        M.execute(command, self.out, self.out, 'bad_origin', mode='normal')
+
+    def test_mutant_assertion_without_origin_evidence_is_rejected(self):
+        command = provenance_command()
+        stderr = 'Ran 71 tests\nAssertionError: changed semantics\nFAILED (failures=1)\n'
+        completed = subprocess.CompletedProcess(command, 1, '', stderr)
+        with mock.patch.object(M.subprocess, 'run', return_value=completed):
+            with self.assertRaisesRegex(RuntimeError, 'mutation'):
+                M.execute(command, self.out, self.out, 'mutant', mutant=True,
+                          mode='normal', mutation='allow_green_ci')
             with self.assertRaisesRegex(RuntimeError, 'baseline failed'):
-                M.execute(self.command, self.out, self.out, 'baseline', mode='normal')
+                M.execute(command, self.out, self.out, 'baseline', mode='normal')
         self.assertFalse((self.out / 'mutant.timeout.json').exists())
+        self.assertEqual(json.loads((self.out / 'mutant.process.json').read_text())['returncode'], 1)
 
     def test_completed_bad_coverage_or_program_errors_still_fail(self):
         bad_stderr = [
@@ -160,11 +260,18 @@ class ValidationTimeoutTests(unittest.TestCase):
             with self.subTest(mutant_timeout=mutant_timeout):
                 out = self.out / str(mutant_timeout)
                 argv = [str(SCRIPT), '--output', str(out)]
-                baseline = subprocess.CompletedProcess(self.command, 0, '', 'Ran 71 tests\nOK\n')
+                baseline = subprocess.CompletedProcess(self.command, 0, '', SYNTHETIC_BASELINE)
                 gate = subprocess.CompletedProcess(self.command, 0, (M.ROOT / 'RESULTS.json').read_bytes(), b'')
                 responses = [baseline, gate, timeout] if mutant_timeout else [timeout]
+                pending = list(responses)
+                def run_child(*args, **kwargs):
+                    result = pending.pop(0)
+                    if isinstance(result, BaseException):
+                        raise result
+                    publish_runner_channel(kwargs.get('env'), result)
+                    return result
                 with mock.patch.object(sys, 'argv', argv):
-                    with mock.patch.object(M.subprocess, 'run', side_effect=responses) as run:
+                    with mock.patch.object(M.subprocess, 'run', side_effect=run_child) as run:
                         with self.assertRaises(subprocess.TimeoutExpired) as caught:
                             M.main()
                 self.assertIs(caught.exception, timeout)
@@ -241,10 +348,11 @@ class ValidationTimeoutTests(unittest.TestCase):
         self.assertEqual(record['cwd'], 'relative-cwd')
 
     def test_initial_clock_failure_does_not_change_completed_baseline(self):
-        completed = subprocess.CompletedProcess(self.command, 0, 'out', 'Ran 71 tests\nOK\n')
+        command = provenance_command()
+        completed = subprocess.CompletedProcess(command, 0, 'out', SYNTHETIC_BASELINE)
         with mock.patch.object(M.time, 'monotonic', side_effect=OSError('clock unavailable')):
-            with mock.patch.object(M.subprocess, 'run', return_value=completed):
-                M.execute(self.command, self.out, self.out, 'baseline', mode='normal')
+            with mock.patch.object(M.subprocess, 'run', side_effect=publishing(completed)):
+                M.execute(command, self.out, self.out, 'baseline', mode='normal')
         self.assertEqual((self.out / 'baseline.stdout').read_text(), 'out')
         self.assertEqual((self.out / 'baseline.stderr').read_text(), completed.stderr)
         self.assertFalse((self.out / 'baseline.timeout.json').exists())
@@ -276,8 +384,14 @@ class ValidationTimeoutTests(unittest.TestCase):
 
 class ReplayGateRefusalControls(unittest.TestCase):
     """Mutation-gap controls: refusal paths of execute()/main() that the tests above leave unpinned."""
-    BASELINE = 'Ran 71 tests\nOK\n'
-    DETECTED = 'Ran 71 tests\nAssertionError: changed semantics\nFAILED (failures=1)\n'
+    BASELINE = SYNTHETIC_BASELINE
+    # Synthetic transcript for testing orchestration only; it is never evidence of a real child.
+    DETECTED = ('FAIL: test_00 (fixture.Fixture.test_00)\n'
+                'Ran 71 tests in 0.01s\nAssertionError: changed semantics\nFAILED (failures=1)\n'
+                'SOURCE_MUTATION_PHASES|' + json.dumps(phase_document([{
+                    'id': 'fixture.Fixture.test_00', 'phase': 'body', 'kind': 'failure',
+                    'origin_authorized': True,
+                    'origin_frames': [{'file': 'fixture.py', 'function': 'test_00', 'line': 1}]}])) + '\n')
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -285,6 +399,65 @@ class ReplayGateRefusalControls(unittest.TestCase):
         self.out = Path(self.temp.name)
         self.command = [sys.executable, '-B', '-S', 'test.py']
         self.two = dict(list(M.MUTANTS.items())[:2])
+
+    def test_real_child_origin_and_lifecycle_are_required(self):
+        cases = {
+            'oracle': ('def operation():\n    return 1\n', '', 'self.assertEqual(subject.operation(), 2)', True),
+            'subject': ('def operation():\n    raise AssertionError("subject failure")\n', '', 'subject.operation()', False),
+            'helper': ('def operation():\n    return 1\n', '', 'helper()', False),
+            'runtime': ('def operation():\n    raise RuntimeError("runtime failure")\n', '', 'subject.operation()', False),
+            'setup': ('def operation():\n    return 1\n', '    def setUp(self):\n        if self._testMethodName == "test_00": raise AssertionError("setup failure")\n', 'self.assertTrue(True)', False),
+            'callback': ('def operation():\n    return 1\n', '', '(lambda: (_ for _ in ()).throw(AssertionError("callback failure")))()', False),
+        }
+        for label, (subject, setup, body, expected) in cases.items():
+            with tempfile.TemporaryDirectory() as temp:
+                cwd = Path(temp)
+                (cwd / 'subject.py').write_text(subject)
+                (cwd / 'test_probe.py').write_text(
+                    'import unittest\nimport subject\ndef helper():\n    raise AssertionError("helper failure")\n'
+                    'class Fixture(unittest.TestCase):\n' + setup + '    def test_00(self):\n        ' + body +
+                    '\nfor i in range(70):\n    setattr(Fixture, "test_pass_%02d" % i, lambda self: self.assertTrue(True))\n')
+                for mode, flags in [('normal', []), ('optimized', ['-O'])]:
+                    with self.subTest(label=label, mode=mode):
+                        cmd = [sys.executable, '-E', '-B', *flags, '-S', str(M.ORIGIN_HELPER), '--_unittest',
+                               '-m', 'unittest', 'discover', '-p', 'test_*.py', '-v']
+                        name = label + '_' + mode
+                        if expected:
+                            M.execute(cmd, cwd, self.out, name, mutant=True, mode=mode, mutation=label)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, 'mutation'):
+                                M.execute(cmd, cwd, self.out, name, mutant=True, mode=mode, mutation=label)
+                        self.assertTrue((self.out / (name + '.stderr')).is_file())
+
+    def test_actual_suite_rejects_subject_origin_assertion(self):
+        with tempfile.TemporaryDirectory() as temp:
+            packet = Path(temp) / 'packet'
+            shutil.copytree(PACKET, packet, ignore=shutil.ignore_patterns('__pycache__'))
+            target = packet / 'hard_gate.py'
+            text = target.read_text()
+            anchor = 'def validate_graph_fail_closed(graph: dict[str, Any]) -> None:\n'
+            self.assertEqual(text.count(anchor), 1)
+            target.write_text(text.replace(anchor, anchor + "    raise AssertionError('CBZ_SUBJECT_ORIGIN_ADVERSE')\n", 1))
+            for mode in ('normal', 'optimized'):
+                with self.subTest(mode=mode):
+                    name = 'actual_subject_' + mode
+                    with self.assertRaisesRegex(RuntimeError, 'authorized test assertion'):
+                        M.execute(provenance_command(mode), packet, self.out, name,
+                                  mutant=True, mode=mode, mutation='subject_assertion')
+                    stderr = (self.out / (name + '.stderr')).read_text()
+                    self.assertIn('CBZ_SUBJECT_ORIGIN_ADVERSE', stderr)
+                    self.assertIn('Ran 71 tests', stderr)
+                    self.assertEqual(json.loads((self.out / (name + '.process.json')).read_text())['returncode'], 1)
+
+    def test_missing_or_changed_helper_is_refused(self):
+        for content in (None, b'# untrusted helper\n'):
+            with self.subTest(content=content):
+                path = self.out / ('missing.py' if content is None else 'changed.py')
+                if content is not None:
+                    path.write_bytes(content)
+                with mock.patch.object(M, 'ORIGIN_HELPER', path):
+                    with self.assertRaisesRegex(RuntimeError, 'origin helper'):
+                        M.origin_helper()
 
     def completed(self, code, stderr, stdout=''):
         return subprocess.CompletedProcess(self.command, code, stdout, stderr)
@@ -299,9 +472,19 @@ class ReplayGateRefusalControls(unittest.TestCase):
                           mutation='allow_green_ci' if mutant else None)
 
     def main(self, out, responses, mutants):
+        def run(*args, **kwargs):
+            if isinstance(responses, BaseException):
+                raise responses
+            result = responses(*args, **kwargs) if callable(responses) else run.queue.pop(0)
+            if isinstance(result, BaseException):
+                raise result
+            publish_runner_channel(kwargs.get('env'), result)
+            return result
+        if not callable(responses) and not isinstance(responses, BaseException):
+            run.queue = list(responses)
         with mock.patch.object(sys, 'argv', [str(SCRIPT), '--output', str(out)]):
             with mock.patch.object(M, 'MUTANTS', mutants):
-                with mock.patch.object(M.subprocess, 'run', side_effect=responses) as self.run:
+                with mock.patch.object(M.subprocess, 'run', side_effect=run) as self.run:
                     with mock.patch.object(M, 'print', create=True):  # keep the success JSON out of test logs
                         M.main()
 
@@ -332,7 +515,7 @@ class ReplayGateRefusalControls(unittest.TestCase):
         responses, streams = {}, {}
         for mode, flags in (('normal', []), ('optimized', ['-O'])):
             prefix = [sys.executable, '-E', '-B', *flags, '-S']
-            tests = prefix + ['-m', 'unittest', 'discover', '-p', 'test_*.py', '-v']
+            tests = prefix + [str(M.ORIGIN_HELPER), '--_unittest', '-m', 'unittest', 'discover', '-p', 'test_*.py', '-v']
             baseline_stdout = 'baseline ' + mode + '\n'
             responses[(tuple(tests), str(M.ROOT))] = self.completed(0, self.BASELINE, baseline_stdout)
             responses[(tuple(prefix + ['hard_gate.py']), str(M.ROOT))] = self.gate()
@@ -349,7 +532,7 @@ class ReplayGateRefusalControls(unittest.TestCase):
         self.assertEqual(self.run.call_count, 52)
         for offset, mode, flags in ((0, 'normal', []), (26, 'optimized', ['-O'])):
             prefix = [sys.executable, '-E', '-B', *flags, '-S']
-            tests = prefix + ['-m', 'unittest', 'discover', '-p', 'test_*.py', '-v']
+            tests = prefix + [str(M.ORIGIN_HELPER), '--_unittest', '-m', 'unittest', 'discover', '-p', 'test_*.py', '-v']
             baseline, gate = self.run.call_args_list[offset:offset + 2]
             self.assertEqual(baseline.args[0], tests)
             self.assertEqual(baseline.kwargs['cwd'], M.ROOT)
@@ -393,7 +576,7 @@ class ReplayGateRefusalControls(unittest.TestCase):
         for offset, expected in ((0, 0), (3, 1)):
             tests = calls[offset].args[0]
             gate = calls[offset + 1].args[0]
-            prefixes = {'tests_and_mutants': tests[:tests.index('-m')], 'hard_gate': gate[:-1]}
+            prefixes = {'tests_and_mutants': tests[:tests.index('-S') + 1], 'hard_gate': gate[:-1]}
             for constructor, prefix in prefixes.items():
                 for ambient in (None, '0', '1', '2'):
                     with self.subTest(expected=expected, constructor=constructor, ambient=ambient):
@@ -424,17 +607,109 @@ class ReplayGateRefusalControls(unittest.TestCase):
                     observed.append(child)
                     return child
                 accepted = True
+                caught = None
                 with mock.patch.object(M.subprocess, 'run', side_effect=run):
                     try:
                         M.execute(command, self.out, self.out, label, mutant=mutant,
                                   mode='normal', mutation='controlled_stderr' if mutant else None)
-                    except RuntimeError:
+                    except RuntimeError as exc:
                         accepted = False
+                        caught = exc
                 self.assertEqual(len(observed), 1)
                 self.assertEqual(observed[0].returncode, code)
                 self.assertEqual(observed[0].stderr, self.DETECTED)
                 self.assertEqual((self.out / (label + '.stderr')).read_text(), self.DETECTED)
-                self.assertEqual(accepted, mutant and code == 1)
+                # A -c child is refused because its argv is not the helper, before any transcript is graded.
+                self.assertFalse(accepted)
+                self.assertIn('provenance command mismatch', str(caught))
+
+    def forged_transcript(self, kind):
+        if kind == 'kill':
+            events = [{'id': 'fixture.Fixture.test_00', 'phase': 'body', 'kind': 'failure',
+                       'origin_authorized': True,
+                       'origin_frames': [{'file': 'fixture.py', 'function': 'test_00', 'line': 1}]}]
+            body = ('FAIL: test_00 (fixture.Fixture.test_00)\nAssertionError: forged\n'
+                    'Ran 71 tests in 0.01s\nFAILED (failures=1)\n')
+        else:
+            events, body = [], 'Ran 71 tests in 0.01s\n\nOK\n'
+        phase = phase_document(events)
+        return phase, body + 'SOURCE_MUTATION_PHASES|' + json.dumps(phase) + '\n'
+
+    def test_import_time_exit_cannot_forge_runner_evidence(self):
+        # Real helper argv, not -c. The child replaces stderr and exits at import.
+        helper = M.origin_helper()
+        for mode in ('normal', 'optimized'):
+            for kind, code, mutant in (('kill', 1, True), ('ok', 0, False)):
+                for forged_stdout in (False, True):
+                    with self.subTest(mode=mode, kind=kind, forged_stdout=forged_stdout):
+                        phase, transcript = self.forged_transcript(kind)
+                        payload = {'sentinel': helper.RUNNER_SENTINEL, 'nonce': None, 'status': code, **phase}
+                        source = ('import json, os, sys\n'
+                                  'sys.stderr.write(%r)\nsys.stderr.flush()\n' % transcript)
+                        if forged_stdout:
+                            source += ('sys.stdout.write(%r + json.dumps(%r) + "\\n")\n'
+                                       'sys.stdout.flush()\n' % (helper.RUNNER_SENTINEL + '|', payload))
+                        source += 'os._exit(%d)\n' % code
+                        cwd = self.out / ('forge-%s-%s-%s' % (mode, kind, forged_stdout))
+                        cwd.mkdir()
+                        (cwd / 'test_forged.py').write_text(source)
+                        name = 'forged_' + mode + '_' + kind + ('_stdout' if forged_stdout else '')
+                        with self.assertRaises(RuntimeError) as caught:
+                            M.execute(provenance_command(mode), cwd, self.out, name, mutant=mutant,
+                                      mode=mode, mutation='forged_transcript' if mutant else None)
+                        stderr = (self.out / (name + '.stderr')).read_text()
+                        stdout = (self.out / (name + '.stdout')).read_text()
+                        self.assertEqual(stderr, transcript)
+                        self.assertEqual(json.loads((self.out / (name + '.process.json')).read_text())['returncode'], code)
+                        saved = subprocess.CompletedProcess(provenance_command(mode), code, stdout, stderr)
+                        streams = helper.classify(saved, M.EXPECTED_TESTS)
+                        if forged_stdout:
+                            self.assertEqual(streams['killed' if mutant else 'control_pass'], True)
+                        else:
+                            self.assertFalse(streams['killed'])
+                            self.assertFalse(streams['control_pass'])
+                        self.assertFalse(streams['killed'] and not mutant)
+                        if mutant:
+                            self.assertIn('authorized test assertion', str(caught.exception))
+                        else:
+                            self.assertIn('baseline failed provenance', str(caught.exception))
+                        direct = helper.classify(saved, M.EXPECTED_TESTS, '', 'parent-nonce')
+                        self.assertFalse(direct['killed'])
+                        self.assertFalse(direct['control_pass'])
+
+    def test_live_skip_expected_failure_and_unexpected_success_are_refused(self):
+        heads = {
+            'skip': '    @unittest.skip("live skip")\n    def test_00(self):\n        self.fail("skipped")\n',
+            'expected': '    @unittest.expectedFailure\n    def test_00(self):\n        self.fail("expected")\n',
+            'unexpected': '    @unittest.expectedFailure\n    def test_00(self):\n        self.assertTrue(True)\n',
+        }
+        markers = {'skip': 'skipped=', 'expected': 'expected failures=', 'unexpected': 'unexpected successes='}
+        rest = ''.join('    def test_%02d(self):\n        self.assertTrue(True)\n' % i for i in range(1, 71))
+        helper = M.origin_helper()
+        for mode in ('normal', 'optimized'):
+            for kind, head in heads.items():
+                with self.subTest(mode=mode, kind=kind):
+                    cwd = self.out / ('live-%s-%s' % (mode, kind))
+                    cwd.mkdir()
+                    (cwd / 'test_live.py').write_text('import unittest\nclass Fixture(unittest.TestCase):\n' + head + rest)
+                    name = 'live_' + mode + '_' + kind
+                    with self.assertRaises(RuntimeError) as caught:
+                        M.execute(provenance_command(mode), cwd, self.out, name, mutant=False, mode=mode)
+                    stderr = (self.out / (name + '.stderr')).read_text()
+                    stdout = (self.out / (name + '.stdout')).read_text()
+                    self.assertIn('Ran 71 tests', stderr)
+                    self.assertIn(markers[kind], stderr)
+                    if kind == 'skip':
+                        self.assertIn('unexpected test coverage', str(caught.exception))
+                    else:
+                        self.assertIn('baseline failed provenance', str(caught.exception))
+                    verdict = helper.classify(
+                        subprocess.CompletedProcess(provenance_command(mode),
+                                                    json.loads((self.out / (name + '.process.json')).read_text())['returncode'],
+                                                    stdout, stderr),
+                        M.EXPECTED_TESTS)
+                    self.assertFalse(verdict['killed'])
+                    self.assertFalse(verdict['control_pass'])
 
     def test_source_change_during_replay_refused(self):
         out = self.out / 'drift'
@@ -494,7 +769,7 @@ class ReplayGateRefusalControls(unittest.TestCase):
                     responses, expected_calls = {}, []
                     for mode, flags in (('normal', []), ('optimized', ['-O'])):
                         prefix = [sys.executable, '-E', '-B', *flags, '-S']
-                        tests = prefix + ['-m', 'unittest', 'discover', '-p', 'test_*.py', '-v']
+                        tests = prefix + [str(M.ORIGIN_HELPER), '--_unittest', '-m', 'unittest', 'discover', '-p', 'test_*.py', '-v']
                         gate = prefix + ['hard_gate.py']
                         responses[(tuple(tests), str(M.ROOT))] = self.completed(0, self.BASELINE)
                         responses[(tuple(gate), str(M.ROOT))] = bad_gate if mode == target_mode else self.gate()
