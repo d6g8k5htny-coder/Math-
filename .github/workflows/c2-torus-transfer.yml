@@ -78,12 +78,11 @@ jobs:
           python $FLAGS transfer.py --check
           python $FLAGS controls.py
           wait "${pids[@]}"
-          # Intended rejection for every omission mutant above, as a fixed literal:
-          # exit 1, stdout contains the driver line, and stderr is empty.
-          # Any other exit 1, exit 0, or other status fails and prints that mutant's logs.
+          # Exact driver output: reject extra text even when the intended line is present.
+          printf '%s\n' 'MISMATCH against RESULTS.json' > /tmp/mutant.expected
           for m in no-image no-theta drop-ratio eta-half fp-const; do
             rc=$(cat "/tmp/mutant_$m.rc")
-            if [ "$rc" = 1 ] && grep -F -q 'MISMATCH against RESULTS.json' "/tmp/mutant_$m.stdout" && [ -f "/tmp/mutant_$m.stderr" ] && [ ! -s "/tmp/mutant_$m.stderr" ]; then
+            if [ "$rc" = 1 ] && [ -f "/tmp/mutant_$m.stdout" ] && cmp -s /tmp/mutant.expected "/tmp/mutant_$m.stdout" && [ -f "/tmp/mutant_$m.stderr" ] && [ ! -s "/tmp/mutant_$m.stderr" ]; then
               echo "mutant $m rejected: MISMATCH against RESULTS.json"
             else
               echo "mutant $m not rejected for the intended reason (rc=$rc)"
